@@ -124,7 +124,7 @@ class ProjectInfo:
         "4.1.1": "Web 上墙端口被占用时自动往后递增（上限 +20，沿用 Media_Wall 规则），并在设置页与弹窗里明确告知实际使用的端口，不再直接失败",
         "4.1.2": "修复 Web 上墙页面永远显示 00:00:00：前端读的是驼峰字段名（baseSeconds 等），服务端给的是蛇形（base_seconds），导致拿到的全是 undefined；已统一为蛇形，并加测试门禁自动核对前后端字段名",
         "4.1.3": "修复 init_web_wall 不幂等：重复调用会丢失旧 WallServer 引用、旧 socket 仍占着端口，导致端口莫名递增且无任何报错；现在重建前先停旧服务，并加集成测试断言",
-        "4.1.4": "统一开源协议为 AGPL-3.0：README、LICENSE、关于页三处此前仍写 MIT，与仓库 2026-11-23 起的 AGPL-3.0 不一致",
+        "4.1.4": "统一开源协议为 AGPL-3.0：README、LICENSE、关于页三处此前仍写 MIT，与仓库 2026-11-23 起的 AGPL-3.0 不一致；顺带把设置页端口提示改成 4.1.1 自动递增后的口径，README 补上 Web 上墙与桌面端截图",
     }
 
     HELP_TEXT = """
@@ -2122,8 +2122,10 @@ class TimerWindow(QMainWindow):
         box.addLayout(port_layout)
 
         port_hint = QLabel(
-            f'默认 {WALL_DEFAULT_PORT}。若提示端口被占用，换一个 1024~65535 之间的数字即可'
-            '（常用 8080 可能被麻将工具等程序占用）。')
+            f'默认 {WALL_DEFAULT_PORT}（取值范围 1024~65535）。'
+            f'这个端口被别的程序占用时，会自动往后找一个空的（最多试到 '
+            f'{WALL_DEFAULT_PORT}+20），状态栏与下方地址会显示真正用的端口。'
+            '常用 8080 可能被麻将工具等程序占用。')
         port_hint.setWordWrap(True)
         port_hint.setStyleSheet("color: #888; font-size: 11px; padding: 2px 5px;")
         box.addWidget(port_hint)
