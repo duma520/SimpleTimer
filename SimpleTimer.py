@@ -39,7 +39,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction, QIcon, QColor, QFont, QFontMetrics,
     QPixmap, QPainter, QPainterPath,
-    QPen, QBrush, QRadialGradient
+    QPen, QBrush, QRadialGradient, QDesktopServices
 )
 
 # PySide6 - QtMultimedia
@@ -54,13 +54,29 @@ except ImportError:
     print("警告: ctypes 不可用，Windows任务栏进度条功能将不可用")
 from datetime import datetime
 
+# 新增 v4.1.0：Web 上墙（这三个模块只依赖标准库，不 import PySide6，
+# 因此即使没有 QApplication 也能安全导入）
+try:
+    from timer_web_state import (
+        MODE_COUNTDOWN, MODE_IDLE, MODE_TIMER, WebWallState,
+    )
+    from timer_web_server import DEFAULT_PORT as WALL_DEFAULT_PORT, WallServer
+    HAS_WEB_WALL = True
+except Exception as _wall_exc:  # noqa: BLE001
+    HAS_WEB_WALL = False
+    WALL_DEFAULT_PORT = 8630
+    MODE_IDLE, MODE_TIMER, MODE_COUNTDOWN = "idle", "timer", "countdown"
+    WebWallState = None  # type: ignore[assignment]
+    WallServer = None    # type: ignore[assignment]
+    print(f"警告: Web 上墙模块加载失败（不影响计时功能）: {_wall_exc!r}")
+
 class ProjectInfo:
     """项目信息元数据（集中管理所有项目相关信息）"""
-    VERSION = "4.0"
-    BUILD_DATE = "2026-08-10"
+    VERSION = "4.1.4"
+    BUILD_DATE = "2026-12-04"
     # BUILD_DATE = datetime.now().strftime("%Y-%m-%d")  # 修改为动态获取当前日期
     AUTHOR = "杜玛"
-    LICENSE = "MIT"
+    LICENSE = "AGPL-3.0"
     COPYRIGHT = "© 永久 杜玛"
     URL = "https://github.com/duma520"
     MAINTAINER_EMAIL = "不提供"
@@ -103,7 +119,12 @@ class ProjectInfo:
         "3.2.0": "增加设置页面时钟显示格式选项（24小时制、12小时制、时分、毫秒、日期时间等），纯时钟窗口支持多种时钟显示方式",
         "3.3.0": "增加时钟填充显示模式（自适应/满屏填充/等比缩放）；修复自定义声音不响（含测试声音）的问题",
         "3.4.0": "设置页面改为多标签子页方式，避免设置项过多显示不完整；新增时钟填充模式；修复音频播放兼容性问题",
-        "4.0": "（无说明）"
+        "4.0": "（无说明）",
+        "4.1.0": "新增 Web 上墙：局域网内任意设备（当贝盒子/手机/平板）浏览器打开 http://本机IP:8630/wall 即可大屏显示时间，支持全屏、防烧屏、进度条；设置页新增「🌐 网页上墙」子页",
+        "4.1.1": "Web 上墙端口被占用时自动往后递增（上限 +20，沿用 Media_Wall 规则），并在设置页与弹窗里明确告知实际使用的端口，不再直接失败",
+        "4.1.2": "修复 Web 上墙页面永远显示 00:00:00：前端读的是驼峰字段名（baseSeconds 等），服务端给的是蛇形（base_seconds），导致拿到的全是 undefined；已统一为蛇形，并加测试门禁自动核对前后端字段名",
+        "4.1.3": "修复 init_web_wall 不幂等：重复调用会丢失旧 WallServer 引用、旧 socket 仍占着端口，导致端口莫名递增且无任何报错；现在重建前先停旧服务，并加集成测试断言",
+        "4.1.4": "统一开源协议为 AGPL-3.0：README、LICENSE、关于页三处此前仍写 MIT，与仓库 2026-11-23 起的 AGPL-3.0 不一致",
     }
 
     HELP_TEXT = """
@@ -876,12 +897,32 @@ class TimeDisplayWindow(QMainWindow):
         
         color = color_map.get(theme, '#2196F3')
         self.time_label.setStyleSheet(f"color: {color};")
+
+        # 新增 v4.1.0：网页上墙同步配色（右键菜单选了固定颜色，网页也跟着换）
+        # 'auto' 表示跟随状态自动取色，直接把 auto 传下去即可
+        parent_timer = getattr(self, 'parent_timer', None)
+        wall_state = getattr(parent_timer, 'web_wall_state', None)
+        if wall_state is not None:
+            try:
+                wall_state.set_config(color_theme=theme)
+            except Exception as e:
+                print(f"同步网页上墙(配色)失败: {e}")
         
     def choose_custom_color(self):
         """选择自定义颜色"""
         color = QColorDialog.getColor()
         if color.isValid():
             self.time_label.setStyleSheet(f"color: {color.name()};")
+
+            # 新增 v4.1.0：网页上墙同步自定义颜色
+            parent_timer = getattr(self, 'parent_timer', None)
+            wall_state = getattr(parent_timer, 'web_wall_state', None)
+            if wall_state is not None:
+                try:
+                    wall_state.set_config(color_theme=color.name())
+                except Exception as e:
+                    print(f"同步网页上墙(自定义配色)失败: {e}")
+
             
     def apply_pixel_shift(self):
         """应用像素移动防烧屏保护"""
@@ -1132,7 +1173,11 @@ class SettingsManager:
             "time_display_pixel_shift_interval": 300,
             "time_display_color_theme": "auto",
             "time_display_clock_format": "24h",  # 时钟显示格式: 24h/12h/hm/12h_hm/ms/datetime
-            "time_display_fill_mode": "auto_fit"  # 时钟填充模式: auto_fit/full_fill/proportional
+            "time_display_fill_mode": "auto_fit",  # 时钟填充模式: auto_fit/full_fill/proportional
+            # 新增 v4.1.0：Web 上墙（局域网内浏览器打开 /wall 显示时间）
+            "web_wall_enabled": True,   # 默认开启，开箱即用
+            "web_wall_port": 8630,      # 避开麻将工具占用的 8080
+            "web_wall_show_progress": True  # 网页上是否显示进度条
         }
         self.settings = self.load_settings()
         self._save_worker = None
@@ -1221,6 +1266,12 @@ class TimerWindow(QMainWindow):
         # 新增：音频播放器（延迟初始化，避免阻塞启动）
         self.media_player = None
         self.audio_output = None
+        # 新增 v4.1.0：Web 上墙（真正的对象延后到 init_web_wall 创建，
+        # 这里先置 None —— load_settings 里的控件还原可能早于服务启动触发信号，
+        # 那时若没有这两个属性就会 AttributeError）
+        self.web_wall_state = None
+        self.web_wall_server = None
+
         # 延迟到事件循环启动后异步初始化音频
         QTimer.singleShot(200, self.init_audio_player_async)
                 
@@ -1253,7 +1304,222 @@ class TimerWindow(QMainWindow):
         QTimer.singleShot(100, self.init_taskbar_progress)
         # 音频播放器延迟初始化
         QTimer.singleShot(500, self.init_audio_player_async)
+        # 新增 v4.1.0：Web 上墙服务（延后启动，避免和窗口初始化抢资源）
+        QTimer.singleShot(800, self.init_web_wall)
     
+    # ==================== 新增 v4.1.0：Web 上墙 ====================
+    def init_web_wall(self):
+        """按设置启动 Web 上墙服务（局域网浏览器打开 /wall 即可显示）
+
+        幂等：重复调用必须先停掉已有的服务再重建。否则旧 WallServer 的引用
+        会被下面两行置 None 覆盖掉，但它的监听 socket 仍然绑在端口上直到进程
+        退出 —— 表现为「端口被自己占用」，之后任何重启都会白白递增到 8631、
+        8632…… 且完全没有报错（典型的静默失败）。
+        """
+        old_server = getattr(self, 'web_wall_server', None)
+        if old_server is not None:
+            try:
+                old_server.stop()
+            except Exception as e:
+                print(f"Web 上墙：重建前停止旧服务失败: {e}")
+        self.web_wall_state = None
+        self.web_wall_server = None
+        if not HAS_WEB_WALL:
+            print("Web 上墙模块未加载，跳过服务启动")
+            return
+
+        settings = self.settings_manager.settings
+        self.web_wall_state = WebWallState(
+            app_name=ProjectInfo.NAME, app_version=ProjectInfo.VERSION)
+        # 把当前显示配置灌进去（格式/主题/进度条开关）
+        self.web_wall_state.set_config(
+            clock_format=settings.get('time_display_clock_format', '24h'),
+            color_theme=settings.get('time_display_color_theme', 'auto'),
+            show_progress=bool(settings.get('web_wall_show_progress', True)),
+        )
+        # 初始画面：如果时间显示窗口已经开着，用它当前的模式，否则空闲
+        self._push_web_wall_state(force_idle=True)
+
+        if not settings.get('web_wall_enabled', True):
+            self._update_web_wall_ui()
+            return
+
+        port = self._safe_int_setting('web_wall_port', WALL_DEFAULT_PORT)
+        self.web_wall_server = WallServer(
+            self.web_wall_state, port=port, app_name=ProjectInfo.NAME)
+        if self.web_wall_server.start():
+            if self.web_wall_server.auto_shifted:
+                # 端口被占用后自动递增了：这条必须打出来、也必须显示在界面上
+                print(f"Web 上墙: {self.web_wall_server.port_shift_note}")
+            for u in self.web_wall_server.urls:
+                print(f"Web 上墙已启动: {u}")
+        else:
+            print(f"Web 上墙启动失败: {self.web_wall_server.last_error}")
+        self._update_web_wall_ui()
+
+    def _safe_int_setting(self, key, fallback):
+        """从设置里取整数端口；非法值回退并提示（不静默）"""
+        raw = self.settings_manager.settings.get(key, fallback)
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            print(f"设置项 {key}={raw!r} 不是有效整数，已回退为 {fallback}")
+            return fallback
+        if not (1 <= val <= 65535):
+            print(f"设置项 {key}={val} 超出 1~65535，已回退为 {fallback}")
+            return fallback
+        return val
+
+    def _push_web_wall_state(self, force_idle=False):
+        """把当前计时状态推给 Web 端。
+
+        只在 UI 线程（状态切换函数 / 秒级显示回调）里调用，内部只做加锁赋值，
+        不会反过来操作 Qt 控件，因此不会造成重入。
+        """
+        if not self.web_wall_state:
+            return
+        try:
+            if force_idle or self.current_timer_type is None:
+                self.web_wall_state.update_clock(MODE_IDLE, 'stopped', 0, 0, 0)
+                return
+            if self.current_timer_type == 'countdown':
+                seconds = self._current_countdown_seconds()
+                total = int(getattr(self, 'total_countdown_seconds', 0) or
+                            getattr(self, 'current_duration', 0) or 0)
+                self.web_wall_state.update_clock(
+                    MODE_COUNTDOWN, self.countdown_state, seconds, total)
+            else:
+                seconds = self._parse_time_str(self.timer_display.text())
+                self.web_wall_state.update_clock(
+                    MODE_TIMER, self.timer_state, seconds, 0, 0)
+        except Exception as e:
+            print(f"同步 Web 上墙状态失败: {e}")
+
+    def _current_countdown_seconds(self):
+        """当前倒计时剩余秒数（以界面显示的文字为准，避免与线程状态打架）"""
+        text = self.countdown_display.text() if hasattr(
+            self, 'countdown_display') else '00:00:00'
+        return self._parse_time_str(text)
+
+    def _sync_web_wall_alarm(self):
+        """到点瞬间把网页切成「已结束」：0 秒 / 进度 100 / 停止态。"""
+        if not getattr(self, 'web_wall_state', None):
+            return
+        try:
+            if self.current_timer_type == 'countdown':
+                total = int(
+                    getattr(self, 'total_countdown_seconds', 0) or
+                    getattr(self, 'current_duration', 0) or 0)
+                self.web_wall_state.update_clock(
+                    MODE_COUNTDOWN, 'stopped', 0, total, 100)
+            elif self.current_timer_type == 'timer':
+                self.web_wall_state.update_clock(MODE_TIMER, 'stopped', 0, 0, 100)
+            else:
+                self.web_wall_state.update_clock(MODE_IDLE, 'stopped', 0, 0, 0)
+        except Exception as e:
+            print(f"同步网页上墙(到点)失败: {e}")
+
+    def apply_web_wall_settings(self, enabled=None, port=None, show_progress=None):
+        """设置页改动后立即生效（实时保存 + 实时重启，不要求重启程序）"""
+        if enabled is not None:
+            self.settings_manager.update_setting('web_wall_enabled', bool(enabled))
+        if port is not None:
+            port = self._safe_int_setting_value(port)
+            self.settings_manager.update_setting('web_wall_port', port)
+        if show_progress is not None:
+            self.settings_manager.update_setting(
+                'web_wall_show_progress', bool(show_progress))
+            if self.web_wall_state:
+                self.web_wall_state.set_config(show_progress=bool(show_progress))
+
+        if not HAS_WEB_WALL or self.web_wall_state is None:
+            self._update_web_wall_ui()
+            return
+
+        want = self.settings_manager.settings.get('web_wall_enabled', True)
+        target_port = self._safe_int_setting('web_wall_port', WALL_DEFAULT_PORT)
+
+        if not want:
+            if self.web_wall_server:
+                self.web_wall_server.stop()
+            self._update_web_wall_ui()
+            return
+
+        if self.web_wall_server is None:
+            self.web_wall_server = WallServer(
+                self.web_wall_state, port=target_port, app_name=ProjectInfo.NAME)
+            self.web_wall_server.start()
+        elif (not self.web_wall_server.running
+              or self.web_wall_server.requested_port != target_port):
+            self.web_wall_server.restart(port=target_port)
+        # 注意：这里比对的是 requested_port 而不是 port_actual。
+        # 端口被占用时 port_actual 会大于 requested_port（自动递增），
+        # 拿 port_actual 比会导致每次调用都判定"端口不对"从而反复重启。
+        self._update_web_wall_ui()
+
+    def _safe_int_setting_value(self, raw):
+        """校验用户输入的端口，非法就抛给界面提示并保留原值"""
+        try:
+            val = int(str(raw).strip())
+        except (TypeError, ValueError):
+            raise ValueError(f"端口必须是 1~65535 的整数，收到 {raw!r}")
+        if not (1 <= val <= 65535):
+            raise ValueError(f"端口必须是 1~65535 的整数，收到 {val}")
+        return val
+
+    def _update_web_wall_ui(self):
+        """刷新设置页里的地址显示与状态文字（控件不存在时静默跳过）"""
+        if not hasattr(self, 'web_wall_url_label'):
+            return
+        enabled = self.settings_manager.settings.get('web_wall_enabled', True)
+        server = getattr(self, 'web_wall_server', None)
+        if not enabled:
+            self.web_wall_status_label.setText('状态：已关闭')
+            self.web_wall_status_label.setStyleSheet("color: #888;")
+            self.web_wall_url_label.setText('—')
+            return
+        if server and server.running:
+            urls = server.urls
+            if getattr(server, 'auto_shifted', False):
+                # 自动递增过：状态文字用橙色并把原委写清。
+                # 用户要拿这个地址去盒子上打开，端口写错就直接打不开。
+                self.web_wall_status_label.setText(
+                    f'状态：运行中（端口 {server.port_actual}，'
+                    f'原端口 {server.requested_port} 被占用已自动改用）')
+                self.web_wall_status_label.setStyleSheet("color: #FF9800;")
+            else:
+                self.web_wall_status_label.setText(
+                    f'状态：运行中（端口 {server.port_actual}）')
+                self.web_wall_status_label.setStyleSheet("color: #4CAF50;")
+            self.web_wall_url_label.setText('\n'.join(urls))
+        else:
+            err = server.last_error if server else '未启动'
+            self.web_wall_status_label.setText(f'状态：未运行（{err}）')
+            self.web_wall_status_label.setStyleSheet("color: #F44336;")
+            self.web_wall_url_label.setText('—')
+
+    def copy_web_wall_url(self):
+        """复制第一个上墙地址到剪贴板"""
+        server = getattr(self, 'web_wall_server', None)
+        if not server or not server.running:
+            QMessageBox.information(
+                self, '提示',
+                'Web 上墙未运行。请先在下方勾选「启用网页上墙」并设置端口。')
+            return
+        QApplication.clipboard().setText(server.urls[0])
+        self.status_bar.showMessage(f'已复制: {server.urls[0]}')
+
+    def open_web_wall_in_browser(self):
+        """用系统默认浏览器打开上墙页（方便本机先验证）"""
+        server = getattr(self, 'web_wall_server', None)
+        if not server or not server.running:
+            QMessageBox.information(
+                self, '提示',
+                'Web 上墙未运行。请先勾选「启用网页上墙」并确认端口未被占用。')
+            return
+        QDesktopServices.openUrl(QUrl(server.urls[-1]))  # 本机用 127.0.0.1
+    # ================== 新增 v4.1.0 结束 ==================
+
     def init_ui(self):
         """初始化界面"""
         # self.setWindowTitle('多功能计时器')
@@ -1609,6 +1875,9 @@ class TimerWindow(QMainWindow):
         # ---- 子标签5：重置设置 ----
         self._create_reset_settings_subtab()
 
+        # ---- 子标签6：网页上墙（v4.1.0 新增）----
+        self._create_web_wall_settings_subtab()
+
         main_layout.addWidget(self.settings_sub_tabs)
         self.tab_widget.addTab(settings_tab, "⚙️ 设置")
 
@@ -1811,6 +2080,139 @@ class TimerWindow(QMainWindow):
         layout.addWidget(reset_group)
         layout.addStretch()
         self.settings_sub_tabs.addTab(tab, "🗑️ 重置")
+
+    def _create_web_wall_settings_subtab(self):
+        """新增 v4.1.0：网页上墙设置子标签页"""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(10)
+
+        group = QGroupBox('网页上墙（局域网大屏显示）')
+        box = QVBoxLayout()
+
+        desc = QLabel(
+            '开启后，同一局域网的设备（如当贝盒子、手机、平板）用浏览器打开下面的地址，'
+            '就能像「纯时间显示」窗口一样大屏看时间。\n'
+            '网页端为只读显示：开始/暂停/重置等操作仍在电脑上进行，避免两边同时操作造成状态错乱。')
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #666; padding: 6px 2px;")
+        box.addWidget(desc)
+
+        self.web_wall_enabled_checkbox = QCheckBox('启用网页上墙')
+        self.web_wall_enabled_checkbox.stateChanged.connect(self.on_web_wall_toggled)
+        box.addWidget(self.web_wall_enabled_checkbox)
+
+        self.web_wall_show_progress_checkbox = QCheckBox('网页上显示进度条')
+        self.web_wall_show_progress_checkbox.stateChanged.connect(
+            self.on_web_wall_show_progress_toggled)
+        box.addWidget(self.web_wall_show_progress_checkbox)
+
+        # 端口
+        port_layout = QHBoxLayout()
+        port_layout.addWidget(QLabel('端口:'))
+        self.web_wall_port_spin = QSpinBox()
+        self.web_wall_port_spin.setRange(1, 65535)
+        self.web_wall_port_spin.setValue(WALL_DEFAULT_PORT)
+        self.web_wall_port_spin.setFixedWidth(100)
+        port_layout.addWidget(self.web_wall_port_spin)
+        self.web_wall_port_apply_btn = QPushButton('应用端口')
+        self.web_wall_port_apply_btn.clicked.connect(self.on_web_wall_port_apply)
+        port_layout.addWidget(self.web_wall_port_apply_btn)
+        port_layout.addStretch()
+        box.addLayout(port_layout)
+
+        port_hint = QLabel(
+            f'默认 {WALL_DEFAULT_PORT}。若提示端口被占用，换一个 1024~65535 之间的数字即可'
+            '（常用 8080 可能被麻将工具等程序占用）。')
+        port_hint.setWordWrap(True)
+        port_hint.setStyleSheet("color: #888; font-size: 11px; padding: 2px 5px;")
+        box.addWidget(port_hint)
+
+        # 分隔
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        box.addWidget(sep)
+
+        # 状态
+        self.web_wall_status_label = QLabel('状态：未启动')
+        self.web_wall_status_label.setStyleSheet("color: #888; font-weight: bold;")
+        box.addWidget(self.web_wall_status_label)
+
+        # 访问地址
+        box.addWidget(QLabel('访问地址（在盒子浏览器里打开）:'))
+        self.web_wall_url_label = QLabel('—')
+        self.web_wall_url_label.setWordWrap(True)
+        self.web_wall_url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.web_wall_url_label.setStyleSheet(
+            "background: #f5f5f5; border: 1px solid #ddd; border-radius: 4px;"
+            "padding: 8px; font-family: Consolas, 'Courier New', monospace;"
+            "color: #1565C0; font-size: 13px;")
+        box.addWidget(self.web_wall_url_label)
+
+        # 按钮
+        btn_layout = QHBoxLayout()
+        self.web_wall_copy_btn = QPushButton('复制地址')
+        self.web_wall_copy_btn.clicked.connect(self.copy_web_wall_url)
+        btn_layout.addWidget(self.web_wall_copy_btn)
+        self.web_wall_open_btn = QPushButton('本机预览')
+        self.web_wall_open_btn.clicked.connect(self.open_web_wall_in_browser)
+        btn_layout.addWidget(self.web_wall_open_btn)
+        btn_layout.addStretch()
+        box.addLayout(btn_layout)
+
+        tip = QLabel(
+            '提示：网页上按 F11 或双击画面进入全屏；画面每分钟自动微量位移，防止大屏烧屏。'
+            '颜色跟随「时钟显示设置」里的配色与格式。')
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #888; font-size: 11px; padding: 4px 2px;")
+        box.addWidget(tip)
+
+        group.setLayout(box)
+        layout.addWidget(group)
+        layout.addStretch()
+        self.settings_sub_tabs.addTab(tab, "🌐 网页上墙")
+
+    def on_web_wall_toggled(self, state):
+        """开关网页上墙（实时生效 + 实时保存）"""
+        try:
+            self.apply_web_wall_settings(enabled=bool(state))
+        except Exception as e:
+            QMessageBox.warning(self, '网页上墙', f'切换失败: {e}')
+
+    def on_web_wall_show_progress_toggled(self, state):
+        """开关网页进度条（实时生效 + 实时保存）"""
+        try:
+            self.apply_web_wall_settings(show_progress=bool(state))
+        except Exception as e:
+            QMessageBox.warning(self, '网页上墙', f'切换失败: {e}')
+
+    def on_web_wall_port_apply(self):
+        """应用新端口（端口被占用会如实提示，不静默失败）"""
+        port = self.web_wall_port_spin.value()
+        try:
+            self.apply_web_wall_settings(port=port)
+        except ValueError as e:
+            QMessageBox.warning(self, '端口无效', str(e))
+            return
+        except Exception as e:
+            QMessageBox.warning(self, '网页上墙', f'应用端口失败: {e}')
+            return
+        server = getattr(self, 'web_wall_server', None)
+        if server and server.running and server.port_actual == port:
+            self.status_bar.showMessage(f'网页上墙已切换到端口 {port}')
+        elif server and server.running and getattr(server, 'auto_shifted', False):
+            # 填的端口被占用，服务自动往后递增成功。必须弹窗告知实际端口 ——
+            # 用户拿旧端口去盒子上打开会白屏，属于"看起来成功实则不可用"。
+            self.status_bar.showMessage(
+                f'网页上墙运行在端口 {server.port_actual}')
+            QMessageBox.information(
+                self, '端口已自动变更',
+                f'端口 {port} 已被占用，网页上墙已自动改用 '
+                f'{server.port_actual}。\n\n'
+                f'盒子上的地址请用：\n{server.urls[0]}')
+        elif server and server.last_error:
+            QMessageBox.warning(self, '端口不可用', server.last_error)
     
     # 新增：时间显示标签点击事件处理
     def on_timer_display_clicked(self, event):
@@ -2148,6 +2550,33 @@ class TimerWindow(QMainWindow):
 
         # 加载最近计时器
         self.update_recent_list()
+
+        # 新增 v4.1.0：网页上墙设置还原（控件创建于 init_ui，此处必已存在）
+        # 注意：这里必须屏蔽信号 —— setChecked/setValue 会触发 toggled/valueChanged，
+        # 进而调 apply_web_wall_settings。而此刻 init_web_wall 还没跑（它挂在
+        # singleShot(800) 上），服务对象尚未创建，若让信号真的跑一遍就会在
+        # 启动时白白重启一次服务，甚至在 offscreen/无界面场景弹出模态框卡死。
+        if hasattr(self, 'web_wall_enabled_checkbox'):
+            self.web_wall_enabled_checkbox.blockSignals(True)
+            self.web_wall_show_progress_checkbox.blockSignals(True)
+            self.web_wall_port_spin.blockSignals(True)
+            try:
+                self.web_wall_enabled_checkbox.setChecked(
+                    bool(settings.get('web_wall_enabled', True)))
+                self.web_wall_show_progress_checkbox.setChecked(
+                    bool(settings.get('web_wall_show_progress', True)))
+                self.web_wall_port_spin.setValue(
+                    self._safe_int_setting('web_wall_port', WALL_DEFAULT_PORT))
+            finally:
+                self.web_wall_enabled_checkbox.blockSignals(False)
+                self.web_wall_show_progress_checkbox.blockSignals(False)
+                self.web_wall_port_spin.blockSignals(False)
+            if self.web_wall_state:
+                self.web_wall_state.set_config(
+                    clock_format=settings.get('time_display_clock_format', '24h'),
+                    color_theme=settings.get('time_display_color_theme', 'auto'),
+                    show_progress=bool(settings.get('web_wall_show_progress', True)),
+                )
     
     def save_current_settings(self):
         """保存当前设置（异步后台保存，避免阻塞UI）"""
@@ -2167,6 +2596,15 @@ class TimerWindow(QMainWindow):
         self.settings_manager.update_setting('time_display_clock_format', self.clock_format_combo.currentData())
         # 新增：保存时钟填充显示模式设置
         self.settings_manager.update_setting('time_display_fill_mode', self.clock_fill_mode_combo.currentData())
+        # 新增 v4.1.0：保存网页上墙设置
+        if hasattr(self, 'web_wall_enabled_checkbox'):
+            self.settings_manager.update_setting(
+                'web_wall_enabled', self.web_wall_enabled_checkbox.isChecked())
+            self.settings_manager.update_setting(
+                'web_wall_show_progress',
+                self.web_wall_show_progress_checkbox.isChecked())
+            self.settings_manager.update_setting(
+                'web_wall_port', self.web_wall_port_spin.value())
     
     def start_timer(self):
         """开始计时"""
@@ -2189,6 +2627,8 @@ class TimerWindow(QMainWindow):
         # 更新计时器状态为运行中
         self.timer_state = 'running'
         self.update_timer_display_style()
+        # 新增 v4.1.0：同步到网页上墙
+        self._push_web_wall_state()
 
         self.timer_thread = TimerThread(0, False)
         self.timer_thread.update_signal.connect(self.update_timer_display)
@@ -2229,6 +2669,8 @@ class TimerWindow(QMainWindow):
                 # 更新计时器状态为暂停
                 self.timer_state = 'paused'
                 self.update_timer_display_style()
+                # 新增 v4.1.0：同步到网页上墙
+                self._push_web_wall_state()
             
                 # 新增：如果时间显示窗口存在，更新状态
                 if self.time_display_window:
@@ -2248,6 +2690,8 @@ class TimerWindow(QMainWindow):
                 # 更新计时器状态为运行中
                 self.timer_state = 'running'
                 self.update_timer_display_style()
+                # 新增 v4.1.0：同步到网页上墙
+                self._push_web_wall_state()
 
                 # 新增：如果时间显示窗口存在，更新状态
                 if self.time_display_window:
@@ -2280,6 +2724,9 @@ class TimerWindow(QMainWindow):
         # 更新计时器状态为停止
         self.timer_state = 'stopped'
         self.update_timer_display_style()
+        # 新增 v4.1.0：同步到网页上墙（重置后显示 00:00:00）
+        if getattr(self, 'web_wall_state', None):
+            self.web_wall_state.update_clock(MODE_IDLE, 'stopped', 0, 0, 0)
     
         self.start_timer_btn.setEnabled(True)
         self.pause_timer_btn.setEnabled(False)
@@ -2335,6 +2782,14 @@ class TimerWindow(QMainWindow):
         # 更新倒计时状态为运行中
         self.countdown_state = 'running'
         self.update_countdown_display_style()
+
+        # 新增 v4.1.0：同步到网页上墙（先给出完整总时长，网页据此算进度）
+        if getattr(self, 'web_wall_state', None):
+            try:
+                self.web_wall_state.update_clock(
+                    MODE_COUNTDOWN, 'running', total_seconds, total_seconds, 0)
+            except Exception as e:
+                print(f"同步网页上墙(倒计时开始)失败: {e}")
         
         # 添加到最近使用列表
         self.add_to_recent_timers(total_seconds)
@@ -2383,6 +2838,8 @@ class TimerWindow(QMainWindow):
                 # 更新倒计时状态为暂停
                 self.countdown_state = 'paused'
                 self.update_countdown_display_style()
+                # 新增 v4.1.0：同步到网页上墙
+                self._push_web_wall_state()
             
                 # 新增：如果时间显示窗口存在，更新状态
                 if self.time_display_window:
@@ -2402,6 +2859,8 @@ class TimerWindow(QMainWindow):
                 # 更新倒计时状态为运行中
                 self.countdown_state = 'running'
                 self.update_countdown_display_style()
+                # 新增 v4.1.0：同步到网页上墙
+                self._push_web_wall_state()
             
                 # 新增：如果时间显示窗口存在，更新状态
                 if self.time_display_window:
@@ -2440,6 +2899,13 @@ class TimerWindow(QMainWindow):
         # 更新倒计时状态为停止
         self.countdown_state = 'stopped'
         self.update_countdown_display_style()
+        # 新增 v4.1.0：同步到网页上墙（显示重置后的设定时长）
+        if getattr(self, 'web_wall_state', None):
+            try:
+                self.web_wall_state.update_clock(
+                    MODE_COUNTDOWN, 'stopped', total_seconds, total_seconds, 0)
+            except Exception as e:
+                print(f"同步网页上墙(倒计时重置)失败: {e}")
     
         self.start_countdown_btn.setEnabled(True)
         self.pause_countdown_btn.setEnabled(False)
@@ -2462,27 +2928,48 @@ class TimerWindow(QMainWindow):
     
     def set_countdown_time(self, seconds):
         """设置倒计时时间"""
-        hours, remainder = divmod(seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        
+        # 先用 total 记住原始总秒数：下面 divmod 会把 seconds 重绑定成「秒的余数」，
+        # 之后无论是显示还是同步网页都不能再用 seconds（这是 v4.0 就存在的 bug，
+        # 表现是点「5分钟」预设后大数字显示成 00:00）。
+        total = int(seconds)
+        hours, remainder = divmod(total, 3600)
+        minutes, secs = divmod(remainder, 60)
+
         self.hour_spin.setValue(hours)
         self.minute_spin.setValue(minutes)
-        self.second_spin.setValue(seconds)
-        
-        self.countdown_display.setText(self.seconds_to_time_str(seconds))
+        self.second_spin.setValue(secs)
+
+        self.countdown_display.setText(self.seconds_to_time_str(total))
     
         # 设置时间时更新样式为停止状态（蓝色）
         self.countdown_state = 'stopped'
         self.update_countdown_display_style()
 
+        # 新增 v4.1.0：同步到网页上墙（用户改了时长，网页要立刻跟上）
+        if getattr(self, 'web_wall_state', None):
+            try:
+                self.web_wall_state.update_clock(
+                    MODE_COUNTDOWN, 'stopped', total, total, 0)
+            except Exception as e:
+                print(f"同步网页上墙(设置时长)失败: {e}")
+
         # 新增：如果时间显示窗口存在，更新时间
         if self.time_display_window and self.current_timer_type == 'countdown':
-            self.time_display_window.update_time(self.seconds_to_time_str(seconds))
+            self.time_display_window.update_time(self.seconds_to_time_str(total))
 
     def update_timer_display(self, time_str, progress):
         """更新计时器显示"""
         self.timer_display.setText(time_str)
         self.timer_progress.setValue(progress)
+
+        # 新增 v4.1.0：秒级同步到网页上墙（这是最准的时刻，直接用餐盘上的值）
+        if HAS_WEB_WALL and getattr(self, 'web_wall_state', None):
+            try:
+                self.web_wall_state.update_clock(
+                    MODE_TIMER, self.timer_state,
+                    self._parse_time_str(time_str), 0, 0)
+            except Exception as e:
+                print(f"同步网页上墙(计时)失败: {e}")
         
         # 更新系统托盘提示
         if hasattr(self, 'tray_icon') and self.current_timer_type == 'timer':
@@ -2502,6 +2989,17 @@ class TimerWindow(QMainWindow):
         """更新倒计时显示"""
         self.countdown_display.setText(time_str)
         self.countdown_progress.setValue(progress)
+
+        # 新增 v4.1.0：秒级同步到网页上墙
+        if HAS_WEB_WALL and getattr(self, 'web_wall_state', None):
+            try:
+                total = int(getattr(self, 'total_countdown_seconds', 0) or
+                            getattr(self, 'current_duration', 0) or 0)
+                self.web_wall_state.update_clock(
+                    MODE_COUNTDOWN, self.countdown_state,
+                    self._parse_time_str(time_str), total, progress)
+            except Exception as e:
+                print(f"同步网页上墙(倒计时)失败: {e}")
         
         # 更新系统托盘提示
         if hasattr(self, 'tray_icon') and self.current_timer_type == 'countdown':
@@ -2778,6 +3276,12 @@ class TimerWindow(QMainWindow):
     def alarm_triggered(self):
         """闹钟触发"""
         try:
+            # 新增 v4.1.0：先把「到点」状态同步给网页，再做播放/弹窗等后续动作。
+            # 为什么必须放最前面：下面的 play_alarm_sound() 在无音频设备的环境里
+            # 会阻塞好一会儿，若把它放在后面，网页就会一直停在「运行中 + 00:00:00」
+            # 不回落，看起来像卡死。
+            self._sync_web_wall_alarm()
+
             # 新增：闹钟触发时恢复原标题和图标
             self.stop_title_time_update()
             self.stop_dynamic_icon()
@@ -3181,6 +3685,9 @@ class TimerWindow(QMainWindow):
         # 如果时间显示窗口已打开，立即更新其格式
         if self.time_display_window:
             self.time_display_window.set_clock_format(format_key)
+        # 新增 v4.1.0：网页上墙同步格式
+        if getattr(self, 'web_wall_state', None):
+            self.web_wall_state.set_config(clock_format=format_key)
 
     def change_clock_fill_mode(self, index):
         """切换时钟填充显示模式"""
@@ -3379,6 +3886,19 @@ class TimerWindow(QMainWindow):
             # 关闭时间显示窗口
             if self.time_display_window:
                 self.time_display_window.close()
+
+            # 新增 v4.1.0：停止 Web 上墙服务（否则进程退出时端口会残留占用）
+            if getattr(self, 'web_wall_server', None):
+                try:
+                    self.web_wall_server.stop()
+                except Exception as e:
+                    print(f"停止网页上墙服务时出错: {e}")
+                self.web_wall_server = None
+            if getattr(self, 'web_wall_state', None):
+                try:
+                    self.web_wall_state.reset()
+                except Exception:
+                    pass
                 
         except Exception as e:
             print(f"清理资源时出错: {e}")
